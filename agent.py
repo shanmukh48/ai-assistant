@@ -41,10 +41,92 @@ def money(n):
     return f"${n:.2f}"
 
 
+def pick_choice(name, said):
+    """If a menu name offers a choice ('A or B ...'), return the name with
+    only the side the caller picked. Otherwise return None (use the name).
+
+    Covers the two shapes on the real menu:
+      'Roast Pork or Chicken Fried Rice' -> 'Chicken Fried Rice' /
+                                             'Roast Pork Fried Rice'
+      'Lo Mein (Pork or Chicken)'        -> 'Chicken Lo Mein' / 'Pork Lo Mein'
+      'Pork, Chicken or Shrimp Lo Mein'  -> 'Chicken Lo Mein', etc.
+      'Hunan Beef or Chicken'            -> 'Hunan Chicken' / 'Hunan Beef'
+    The caller must name the protein; a bare 'fried rice' or 'lo mein'
+    keeps the full menu name, which is the honest answer then.
+    """
+    t = " ".join(said.lower().replace("&", " and ").split())
+
+    def contains(phrase):
+        return " ".join(phrase.lower().replace("&", " and ").split()) in t
+
+    # Shape 1: 'Base (A or B)' — the choice sits in parentheses.
+    m = re.search(r"^(.*?)\s*\(([^)]* or [^)]*)\)", name)
+    if m:
+        base = m.group(1).strip()
+        options = [o.strip() for o in m.group(2).split(" or ")]
+        said_words = set(content_words(t))
+        picked = [o for o in options
+                  if set(content_words(o)) and set(content_words(o)) <= said_words]
+        if len(picked) == 1:
+            # 'Chow Mein / Chop Suey': use the half the caller named.
+            halves = [h.strip() for h in base.split("/")]
+            named = [h for h in halves if contains(h)]
+            use_base = named[0] if named else halves[0]
+            rest = " ".join(p for p in re.findall(r"\([^)]*\)", name)
+                            if " or " not in p)
+            variant = f"{picked[0]} {use_base}"
+            return f"{variant} {rest}".strip() if rest else variant
+        return None
+
+    # Shape 2: 'A or B <tail>' — the choice is inline. Parentheticals
+    # ('(with White Rice)', '(Dinner Combination ...)') are stripped for
+    # the analysis and put back on the chosen name for display.
+    core = re.sub(r"\s*\([^)]*\)", "", name).strip()
+    parens = " ".join(re.findall(r"\([^)]*\)", name))
+    m = re.match(r"^(.+?) or (.+)$", core)
+    if not m:
+        return None
+    left, right = m.group(1), m.group(2)
+    right_words = right.split()
+    variant = None
+    if len(right_words) >= 2:
+        tail = " ".join(right_words[1:])
+        options = ([o.strip() for o in re.split(r",\s*", left)]
+                   + [right_words[0]])
+        if contains(right):
+            variant = right
+        else:
+            for opt in options:
+                if contains(f"{opt} {tail}"):
+                    variant = f"{opt} {tail}"
+                    break
+            if not variant:
+                for opt in options:
+                    if contains(f"{opt} {tail.split()[0]}"):
+                        variant = f"{opt} {tail}"
+                        break
+    else:
+        # Single-word right side: 'Hunan Beef or Chicken' — the head
+        # ('Hunan') is shared, the last word of the left is the other pick.
+        head = " ".join(left.split()[:-1])
+        if contains(f"{head} {right}"):
+            variant = f"{head} {right}"
+        elif contains(left):
+            variant = left
+    if not variant:
+        return None
+    return f"{variant} {parens}".strip() if parens else variant
+
+
 def content_words(text):
     """Significant words of a dish/caller phrase: letters only, len >= 2,
-    stopwords dropped, parentheticals (with White Rice, For 2, ...) dropped."""
-    text = re.sub(r"\([^)]*\)", " ", text.lower())
+    stopwords dropped. Parentheticals are dropped too — except a choice
+    like '(Pork or Chicken)', whose words are real menu options and must
+    stay matchable, so 'Chicken Lo Mein' finds the plain lo mein instead
+    of the dinner combination."""
+    def _strip(m):
+        return m.group(0) if " or " in m.group(0) else " "
+    text = re.sub(r"\([^)]*\)", _strip, text.lower())
     words = re.split(r"[^a-z]+", text)
     return [w for w in words if len(w) >= 2 and w not in STOPWORDS]
 
@@ -54,6 +136,7 @@ class Agent:
         self.menu = menu
         self.order = []  # each: {"item": str, "size": str|None, "addons": [...], "price": float}
         self.pending = None  # item dict awaiting a size choice
+        self.pending_display = None  # chosen side of an 'A or B' dish, if any
         self.pending_addon_item = None  # item awaiting an add-on answer
         self.awaiting_fulfillment = False  # pickup-or-delivery choice
         self.awaiting_delivery = False  # delivery address
@@ -97,11 +180,12 @@ class Agent:
         return [s for s in ("pint", "quart", "small", "large", "medium")
                 if s in item]
 
-    def size_question(self, item):
+    def size_question(self, item, display=None):
+        name = display or item["name"]
         ss = self.sizes(item)
         opts = " or ".join(f"a {SIZE_LABELS[s]}" for s in ss)
         prices = ", ".join(f"{SIZE_LABELS[s]} is {money(item[s])}" for s in ss)
-        return (f"{item['name']} — would you like {opts}? "
+        return (f"{name} — would you like {opts}? "
                 f"{prices.capitalize()}.")
 
     def resolve_size(self, item, said):
@@ -206,22 +290,24 @@ class Agent:
         # size answer for a pending item
         if self.pending:
             item = self.pending
+            display = self.pending_display or item["name"]
             for said in ("pint", "quart", "small", "medium", "large"):
                 if re.search(rf"\b{said}\b", t):
                     size = self.resolve_size(item, said)
                     if not size:
                         return ("Sorry, that size is not available for "
-                                f"{item['name']}. " + self.size_question(item))
+                                f"{display}. " + self.size_question(item, display))
                     self.pending = None
+                    self.pending_display = None
                     price = item[size]
-                    self.order.append({"item": item["name"], "size": size,
-                                       "addons": [], "price": price})
+                    self.order.append({"item": display, "menu_name": item["name"],
+                                       "size": size, "addons": [], "price": price})
                     if "addons" in item:
                         self.pending_addon_item = self.order[-1]
                         adds = ", ".join(a["name"] for a in item["addons"])
-                        return (f"Got it, a {size} {item['name']} for {money(price)}. "
+                        return (f"Got it, a {size} {display} for {money(price)}. "
                                 f"Would you like to add {adds}?")
-                    return (f"Got it, a {size} {item['name']} for {money(price)}. "
+                    return (f"Got it, a {size} {display} for {money(price)}. "
                             "Would you like anything else, or are you done with your order?")
             return ("We have " + " or ".join(self.sizes(item)) +
                     ". Which size would you like?")
@@ -231,7 +317,8 @@ class Agent:
         if self.pending_addon_item:
             entry = self.pending_addon_item
             self.pending_addon_item = None
-            item = next(i for _, i in self.all_items() if i["name"] == entry["item"])
+            item = next(i for _, i in self.all_items()
+                        if i["name"] == entry.get("menu_name", entry["item"]))
             for addon in item.get("addons", []):
                 if addon["name"] in t:
                     entry["addons"].append(addon["name"])
@@ -248,20 +335,25 @@ class Agent:
         found = self.find_item(t)
         if found:
             cat, item = found
+            # If the menu line offers a choice ('Roast Pork or Chicken
+            # Fried Rice') and the caller picked one side, confirm and
+            # charge only that side — never the whole 'A or B' name.
+            display = pick_choice(item["name"], t) or item["name"]
             ss = self.sizes(item)
             if len(ss) > 1:
                 self.pending = item
-                return self.size_question(item)
+                self.pending_display = display
+                return self.size_question(item, display)
             if len(ss) == 1:
                 size = ss[0]
-                self.order.append({"item": item["name"], "size": size,
-                                   "addons": [], "price": item[size]})
-                return (f"Added {item['name']} — it comes as a {size} "
+                self.order.append({"item": display, "menu_name": item["name"],
+                                   "size": size, "addons": [], "price": item[size]})
+                return (f"Added {display} — it comes as a {size} "
                         f"for {money(item[size])}. Would you like anything else, "
                         "or are you done with your order?")
-            self.order.append({"item": item["name"], "size": None,
-                               "addons": [], "price": item["price"]})
-            return (f"Added {item['name']} for {money(item['price'])}. "
+            self.order.append({"item": display, "menu_name": item["name"],
+                               "size": None, "addons": [], "price": item["price"]})
+            return (f"Added {display} for {money(item['price'])}. "
                     "Would you like anything else, or are you done with your order?")
 
         # menu browsing
