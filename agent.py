@@ -9,6 +9,7 @@ Menu: Main Moon Chinese Restaurant, 773 Hopmeadow St, Simsbury, CT 06070,
 Sizes on the real menu are Pint / Quart (a few appetizers are Small / Large);
 many dishes are quart-only. There are no add-on prices on the menu.
 """
+import difflib
 import json
 import os
 import re
@@ -134,6 +135,40 @@ def content_words(text):
 class Agent:
     def __init__(self, menu):
         self.menu = menu
+        # Vocabulary the caller is expected to use: every significant word
+        # in a dish name, plus the size words. Used to forgive typos and
+        # speech-to-text slips before any matching runs (see correct_typos).
+        self.vocab = set()
+        for _, it in self.all_items():
+            self.vocab.update(content_words(it["name"]))
+        self.vocab.update({"pint", "quart", "small", "large", "medium"})
+        self.order = []  # each: {"item": str, "size": str|None, "addons": [...], "price": float}
+        self.pending = None  # item dict awaiting a size choice
+        self.pending_display = None  # chosen side of an 'A or B' dish, if any
+        self.pending_addon_item = None  # item awaiting an add-on answer
+        self.awaiting_fulfillment = False  # pickup-or-delivery choice
+        self.awaiting_delivery = False  # delivery address
+        self.awaiting_pickup = False  # pickup time
+
+    def correct_typos(self, text):
+        """Forgive a misspelled dish word ('chichken' -> 'chicken').
+
+        A word the caller typed that is not a menu word is replaced by its
+        closest menu word when they share a first letter and are close
+        enough (difflib ratio >= 0.8). Short words and words with no close
+        match are left alone, so ordinary speech is never rewritten.
+        Without this, 'chichken fried rice' shared only 'fried rice' with
+        every fried-rice dish, and the tie-break picked Beef Fried Rice.
+        """
+        def fix(m):
+            w = m.group(0)
+            if len(w) < 3 or w in self.vocab:
+                return w
+            cands = [v for v in self.vocab if v[0] == w[0]]
+            close = difflib.get_close_matches(w, cands, n=1, cutoff=0.8)
+            return close[0] if close else w
+        return re.sub(r"[a-z]+", fix, text)
+        self.menu = menu
         self.order = []  # each: {"item": str, "size": str|None, "addons": [...], "price": float}
         self.pending = None  # item dict awaiting a size choice
         self.pending_display = None  # chosen side of an 'A or B' dish, if any
@@ -237,6 +272,9 @@ class Agent:
         t = text.strip().lower()
         if not t:
             return "Sorry, I didn't catch that. Could you say it again?"
+        # Forgive typos / speech slips first, so every check below — dish
+        # matching, the 'A or B' choice, sizes — sees the intended words.
+        t = self.correct_typos(t)
 
         # pickup-or-delivery choice, right after the order is placed
         if self.awaiting_fulfillment:
