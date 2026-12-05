@@ -81,6 +81,30 @@ def run():
     check(f, "quart", ["quart Shrimp Fried Rice", "$10.95"])
     assert abs(f.total() - 10.95) < 0.01, f"total was {f.total()}"
 
+    # Bug fix (Dec 5, 2026, second one): a typo must not send the caller
+    # to the wrong dish. The user typed "chichken fried rice" live and the
+    # agent answered Beef Fried Rice — "chichken" matched nothing, so every
+    # fried-rice dish tied on "fried rice" and the tie-break picked Beef.
+    # Now the typo is forgiven before matching, so it hears Chicken.
+    g = Agent(load_menu())
+    check(g, "I will go with chichken fried rice",
+          ["Chicken Fried Rice", "pint or a quart", "$6.75", "$10.75"],
+          ["Beef Fried Rice", "Roast Pork"])
+    check(g, "quart", ["quart Chicken Fried Rice", "$10.75"],
+          ["Beef Fried Rice", "Roast Pork"])
+    assert abs(g.total() - 10.75) < 0.01, f"total was {g.total()}"
+
+    h = Agent(load_menu())
+    check(h, "chiken fried rice",
+          ["Chicken Fried Rice", "$6.75", "$10.75"], ["Beef Fried Rice"])
+    check(h, "quart", ["quart Chicken Fried Rice", "$10.75"])
+
+    # And a correctly spelled Beef Fried Rice still lands on beef.
+    i = Agent(load_menu())
+    check(i, "Beef Fried Rice", ["Beef Fried Rice", "$6.95", "$10.95"],
+          ["Chicken Fried Rice"])
+    check(i, "quart", ["quart Beef Fried Rice", "$10.95"])
+
     print("ALL TESTS PASSED — main order total $17.90 "
           "(Hot & Sour Soup quart $7.15 + Chicken Fried Rice quart $10.75)")
 
