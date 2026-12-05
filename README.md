@@ -71,3 +71,4 @@ Rice ($10.75) = **$17.90** before tax.
 - `agent.py` — order brain + interactive chat loop
 - `test_agent.py` — automated test of the example order
 # ai-assistant
+# ai-assistant
